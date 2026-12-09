@@ -7,10 +7,18 @@
 # app's own releases (tools/app-release.sh, docs/box-ready-apps.md).
 #
 # Usage: tools/publish-release.sh [--prerelease] [--allow-dirty] [--dry-run] [variant]
+#        tools/publish-release.sh --promote VERSION
 #   --prerelease   a test version: only boxes whose owner opted in ("Get test
 #                  versions early") install it. Published as a GitHub
 #                  pre-release (never "latest"), and the rolling `testing`
 #                  pre-release gets its manifest, which those boxes also read.
+#                  Give it a plain version number (0.52, not 0.52-test1), so
+#                  it can be promoted as it is once it has proven itself.
+#   --promote V    make the pre-release vV the normal release ("latest"): all
+#                  boxes then install it at night, and new boxes get its card
+#                  image. Nothing is rebuilt or re-signed: its manifest
+#                  already names the bundle. If a test version turns out bad,
+#                  don't promote it: fix, bump VERSION and publish a new one.
 #   --allow-dirty  publish a build made from uncommitted changes
 #   --dry-run      write and verify the manifest, but don't create the release
 # variant: dev (default) or release; release reads its key from local/release.env
@@ -20,17 +28,45 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_ROOT="${BOX_BUILD_ROOT:-/media/me/Claude/rpi-build}"
 REPO="siesta5787/pi2zeroserver"
 
-allow_dirty="" dry_run="" prerelease="" variant=dev
+allow_dirty="" dry_run="" prerelease="" promote="" variant=dev
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--allow-dirty) allow_dirty=1 ;;
 	--prerelease) prerelease=1 ;;
 	--dry-run) dry_run=1 ;;
+	--promote)
+		[ $# -ge 2 ] || { echo "--promote needs a version" >&2; exit 2; }
+		promote="${2#v}"
+		shift ;;
 	-*) echo "unknown option $1" >&2; exit 2 ;;
 	*) variant="$1" ;;
 	esac
 	shift
 done
+
+if [ -n "${promote}" ]; then
+	tag="v${promote}"
+	info="$(gh release view "${tag}" -R "${REPO}" --json isPrerelease,assets \
+		--jq '"\(.isPrerelease) \([.assets[].name] | join(" "))"')" || {
+		echo "No release ${tag}" >&2; exit 1; }
+	read -r is_pre names <<<"${info}"
+	[ "${is_pre}" = true ] || { echo "${tag} isn't a pre-release (already promoted?)" >&2; exit 1; }
+	image_name="box-${promote}.img.xz"
+	for need in manifest.json manifest.json.sig "box-${promote}.raucb" "${image_name}"; do
+		case " ${names} " in *" ${need} "*) ;; *)
+			echo "${tag} has no ${need}: only release builds' pre-releases can be promoted" >&2
+			exit 1 ;;
+		esac
+	done
+	if [ -n "${dry_run}" ]; then
+		echo "Dry run: would make ${tag} the latest release (assets: ${names})"
+		exit 0
+	fi
+	gh release edit "${tag}" -R "${REPO}" --prerelease=false --latest --title "Box ${promote}" \
+		--notes "System ${promote}. New box: flash ${image_name} (docs/setup-guide.md). Existing boxes update themselves."
+	echo "Promoted ${tag}: all boxes install it at night"
+	exit 0
+fi
 
 images="${BUILD_ROOT}/output/${variant}/images"
 if [ "${variant}" = release ] && [ -z "${BOX_MANIFEST_KEY:-}" ] && [ -f "${PROJECT_DIR}/local/release.env" ]; then

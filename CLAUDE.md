@@ -145,7 +145,7 @@ images) and `docs/box-api.md` (the optional box API).
 
 ## Releasing
 
-- Versions: the `VERSION` file (0.50, 0.51, ...; test versions `0.51-test1`),
+- Versions: the `VERSION` file (0.50, 0.51, ...; plain numbers for test versions too),
   compared by `agent/src/version.rs` (numbers part by part; a `-suffix` comes
   before the plain version; old date versions like `2026.10.24.1323-g...` are
   older than any number). Bump `VERSION` for every release; publishing refuses a
@@ -168,6 +168,10 @@ images) and `docs/box-api.md` (the optional box API).
   early" read that manifest (`/etc/box/manifest-testing-url`); they take
   whichever of the two has the newer system, so a later regular release
   overtakes it. Use this to try updates on one box before everyone gets them.
+  Owner's choice (since 0.51): every release goes out as a pre-release first,
+  with a plain version number (no `-test` suffix), then `tools/publish-release.sh
+  --promote <version>` makes that same release "latest" for everyone, without
+  rebuilding. A bad test version is never promoted: fix, bump, publish the next.
 - Release keys were made on 2026-10-22 in `~/box-release-keys` (paths in
   `local/release.env`); the owner backs that folder up offline. Releases
   published before then are dev-signed: release boxes ignore them, and dev
