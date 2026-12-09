@@ -1,0 +1,26 @@
+#!/bin/sh
+# ExecStopPost of box-app.service (runs as root). When the app stopped without
+# being asked to (ran out of memory, crashed, exited with an error), note it in
+# /data/agent/app-events for the status page (see agent/src/app_memory.rs) and
+# on the screen. systemd sets SERVICE_RESULT, EXIT_CODE and EXIT_STATUS.
+#
+# Line format: <unix time> <result> <exit code> <exit status>
+#   e.g. "1765230000 oom-kill killed KILL", "1765230100 exit-code exited 1"
+set -u
+
+result="${SERVICE_RESULT:-success}"
+[ "${result}" = success ] && exit 0
+
+log=/data/agent/app-events
+keep=500
+echo "$(date +%s) ${result} ${EXIT_CODE:--} ${EXIT_STATUS:--}" >> "${log}" 2>/dev/null || exit 0
+if [ "$(wc -l < "${log}")" -gt "${keep}" ]; then
+	tail -n "${keep}" "${log}" > "${log}.new" && mv "${log}.new" "${log}"
+fi
+
+case "${result}" in
+oom-kill) what="went over its memory limit and was stopped" ;;
+*) what="stopped unexpectedly (${result} ${EXIT_STATUS:-})" ;;
+esac
+echo "box: the app ${what}; it restarts by itself" > /dev/kmsg 2>/dev/null || true
+exit 0

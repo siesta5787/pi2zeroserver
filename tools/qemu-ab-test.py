@@ -531,6 +531,51 @@ def check_app(con):
     rc, _ = con.sh("wget -q -T 10 -O /dev/null http://127.0.0.1:3100/ && test -s /data/app/state/kidphone.db",
                    timeout=120, check=False)
     check("previous app and its database back", link == f"releases/{APP_VERSION}" and rc == 0, link)
+    check_app_memory_cap(con)
+
+
+def check_app_memory_cap(con):
+    """An app that grabs more than its 256 MB is killed and restarted, the box stays up and
+    says so on its page; the owner's limit applies at once."""
+    cg = "/sys/fs/cgroup/system.slice"
+    # What everything uses with the real app running (QEMU has 1 GB, the Pi ~450 MB)
+    rc, out = con.sh(f"for u in box-app box-agent tailscaled iwd systemd-journald; do "
+                     f"echo $u $(( $(cat {cg}/$u.service/memory.current) >> 20 ))MB; done; "
+                     "echo system.slice $(( $(cat /sys/fs/cgroup/system.slice/memory.current) >> 20 ))MB; "
+                     "grep -E 'MemTotal|MemAvailable' /proc/meminfo", check=False)
+    check("memory use, for the record", True, " · ".join(out.splitlines()))
+    rc, out = con.sh(f"cat {cg}/box-app.service/memory.max", check=False)
+    check("app capped at 256 MB", out.splitlines()[-1:] == [str(256 << 20)], out[-200:])
+    # A shell holding a 320 MB string in a variable
+    rel = "/data/app/releases/greedy"
+    con.sh(f"mkdir -p {rel} && printf '#!/bin/sh\\nx=$(yes | head -c {320 << 20})\\nexec sleep 600\\n' "
+           f"> {rel}/app && chmod 755 {rel}/app && echo greedy > {rel}/VERSION")
+    con.sh("rm -f /data/agent/app-events; date +%s > /tmp/greedy-start && "
+           "ln -sfn releases/greedy /data/app/current && systemctl restart box-app")
+    rc, out = con.sh("for i in $(seq 60); do journalctl -u box-app --since @$(cat /tmp/greedy-start) --no-pager "
+                     "| grep -q 'Scheduled restart job' && exit_ok=1 && break; sleep 3; done; "
+                     "journalctl -u box-app --since @$(cat /tmp/greedy-start) --no-pager | tail -n 8; "
+                     "[ -n \"$exit_ok\" ]", timeout=300, check=False)
+    check("a greedy app is killed at its cap and restarted", rc == 0 and "oom-kill" in out, out[-600:])
+    rc, out = con.sh("wget -q -T 10 -O - http://127.0.0.1/_system/api/health", timeout=60, check=False)
+    check("the box keeps answering meanwhile", rc == 0, out[-200:])
+    rc, out = con.sh("cat /data/agent/app-events", check=False)
+    check("the stop is noted for the status page", rc == 0 and " oom-kill killed KILL" in out, out[-200:])
+    cookie = agent_post(con, "/_system/login", f"password={ADMIN_PASSWORD}")
+    code, body = agent_api(con, "/_system/", cookie)
+    check("the status page says the app ran out of memory", "The app ran out of memory" in body,
+          f"{code} {body[-300:]}")
+
+    con.sh(f"ln -sfn releases/{APP_VERSION} /data/app/current && rm -rf {rel} && systemctl restart box-app")
+    rc, out = con.sh("for i in $(seq 40); do wget -q -T 5 -O /dev/null http://127.0.0.1:3100/ && exit_ok=1 && break; "
+                     "sleep 3; done; [ -n \"$exit_ok\" ]", timeout=300, check=False)
+    check("the real app runs again after the greedy one", rc == 0)
+    code, _ = agent_api(con, "/_system/app/memory", cookie, "mb=192")
+    rc, out = con.sh(f"cat {cg}/box-app.service/memory.max", check=False)
+    check("the owner's memory limit applies at once", code == 303 and out.splitlines()[-1:] == [str(192 << 20)],
+          f"{code} {out[-200:]}")
+    # Kept at 192 MB: checked again after the restart into slot B
+    con.sh("rm -f /data/agent/app-events")
 
 
 def check_tailscale(con):
@@ -788,6 +833,9 @@ def main():
                          "sleep 3; done; [ -n \"$exit_ok\" ] || journalctl -u box-app -n 15 --no-pager; [ -n \"$exit_ok\" ]",
                          timeout=300, check=False)
         check("app still running after the OS update", rc == 0, "" if rc == 0 else out[-600:])
+        rc, out = con.sh("cat /sys/fs/cgroup/system.slice/box-app.service/memory.max", check=False)
+        check("the owner's app memory limit survives a restart", out.splitlines()[-1:] == [str(192 << 20)],
+              out[-200:])
         check("activated Tailscale survives the OS update",
               "/data/tailscale/releases/9999.0.0/" in tailscaled_exe(con), tailscaled_exe(con))
         version_b = con.sh("cat /etc/box-version")[1].splitlines()[-1]

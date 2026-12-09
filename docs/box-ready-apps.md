@@ -20,6 +20,13 @@ switching apps means reflashing the card.
   and `data/` survives app and system updates. SQLite databases (`*.db`) in
   `data/` are snapshotted before each app update and restored if the new
   version doesn't come up.
+- It **fits in 256 MB of memory** (the Pi Zero 2 W has 512 MB for everything;
+  the owner can change the limit to 128–320 MB on the box's page). That
+  includes the page cache of the files it reads, which the kernel gives back
+  first. An app that goes over is killed and restarted 5 seconds later, and the
+  box's page tells the owner it ran out of memory, so keep writes crash-safe
+  (SQLite is). If a new version goes over while it starts, the box rolls the
+  update back like any other update that won't start.
 - **`GET /` answers** (any 2xx/3xx) within 90 seconds of starting: that's how the
   box decides an update worked. Otherwise it puts the previous version and its
   data back.

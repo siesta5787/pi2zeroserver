@@ -14,8 +14,23 @@ WorkingDirectory=/data/app/run
 EnvironmentFile=/data/app/env
 Environment=BOX_API_SOCKET=/run/box/api.sock
 ExecStart=/data/app/current/app
+# A runaway app must not take the box down with it. The Zero 2 W has ~450 MB
+# for everything; without a cap, an app eating it all makes the kernel thrash
+# (the box freezes for minutes) before anything gets killed. At MemoryMax the
+# kernel kills the app at once (its own page cache is dropped first), the
+# whole unit stops (OOMPolicy=kill) and Restart= brings it back in 5 s.
+# If the box itself runs low, the kernel picks the app before anything else.
+# 256 MB is the default; the agent applies the owner's choice from the status
+# page with `systemctl set-property --runtime` (agent/src/app_memory.rs).
+MemoryMax=256M
+MemorySwapMax=0
+OOMPolicy=kill
+OOMScoreAdjust=500
 Restart=on-failure
 RestartSec=5
+# Notes why the app stopped, when it wasn't asked to (for the status page);
+# "+": as root, outside the sandbox
+ExecStopPost=+/usr/libexec/box/app-stopped
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

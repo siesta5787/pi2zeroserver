@@ -2,6 +2,7 @@
 
 use std::fmt::Write;
 
+use crate::app_memory::{CHOICES_MB, DEFAULT_MB, Event, Problem, View as AppMemoryView};
 use crate::manifest::{AppRelease, Check, os_newer};
 use crate::os_update::Install;
 use crate::progress::Progress;
@@ -32,6 +33,7 @@ pub struct Updates<'a> {
     pub last_night: Option<&'a crate::autoupdate::LastRun>,
     /// Time zones to choose from
     pub zones: &'a [String],
+    pub memory: &'a crate::app_memory::View,
 }
 
 /// Escapes text for HTML element content and attribute values.
@@ -77,6 +79,18 @@ fn page_refreshing(title: &str, body: &str, refresh: Option<(u32, &str)>) -> Str
 
 fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{} MB", (bytes + (1 << 19)) >> 20)
+}
+
+fn times(n: usize) -> String {
+    match n {
+        1 => "once".into(),
+        2 => "twice".into(),
+        n => format!("{n} times"),
+    }
 }
 
 fn duration(seconds: u64) -> String {
@@ -247,6 +261,9 @@ fn app_section(s: &Status, u: &Updates) -> String {
             }
         }
     }
+    if u.app_installed.is_some() {
+        b.push_str(&app_memory_lines(s, u.memory));
+    }
     if let Some(name) =
         s.tailscale.dns_name.as_deref().filter(|_| u.app_installed.is_some() && u.serve.configured)
     {
@@ -297,6 +314,9 @@ fn app_section(s: &Status, u: &Updates) -> String {
             if u.manifest.app_testing { " (test version)" } else { "" }
         );
     }
+    if u.app_installed.is_some() {
+        b.push_str(&app_memory_limit(u.memory));
+    }
     let _ = write!(
         b,
         "<p class=\"muted\">From {} · publisher key {}</p></section>",
@@ -304,6 +324,67 @@ fn app_section(s: &Status, u: &Updates) -> String {
         esc(&crate::app_source::fingerprint(&source.public_key))
     );
     b
+}
+
+/// How much memory the app uses, and the times it stopped by itself lately
+fn app_memory_lines(s: &Status, m: &AppMemoryView) -> String {
+    let mut b = String::new();
+    if let Some(used) = m.app_bytes.filter(|_| s.app_running) {
+        let _ = write!(
+            b,
+            "<p class=\"muted\">Using {} of memory (its limit is {} MB).</p>",
+            mb(used),
+            m.limit_mb
+        );
+    }
+    let ago = |e: &Event| duration(m.now.saturating_sub(e.at));
+    let oom: Vec<&Event> = m.events.iter().filter(|e| e.problem == Problem::OutOfMemory).collect();
+    if let Some(last) = oom.last() {
+        let _ = write!(
+            b,
+            "<p class=\"warn\">The app ran out of memory {} in the last week (last time {} ago): it wanted \
+             more than its {} MB limit. The box stopped it before it could freeze everything and started it \
+             again. If this keeps happening, update the app, tell its publisher, or raise its memory limit \
+             below.</p>",
+            times(oom.len()),
+            ago(last),
+            m.limit_mb
+        );
+    }
+    let stopped: Vec<&Event> = m.events.iter().filter(|e| e.problem == Problem::Stopped).collect();
+    if let Some(last) = stopped.last() {
+        let _ = write!(
+            b,
+            "<p class=\"warn\">The app stopped unexpectedly {} in the last week (last time {} ago, {}). \
+             The box started it again.</p>",
+            times(stopped.len()),
+            ago(last),
+            esc(&last.detail)
+        );
+    }
+    b
+}
+
+/// The owner's choice of memory limit for the app
+fn app_memory_limit(m: &AppMemoryView) -> String {
+    let options: String = CHOICES_MB
+        .iter()
+        .map(|&choice| {
+            let sel = if choice == m.limit_mb { " selected" } else { "" };
+            let standard = if choice == DEFAULT_MB { " (standard)" } else { "" };
+            format!("<option value=\"{choice}\"{sel}>{choice} MB{standard}</option>")
+        })
+        .collect();
+    let open = m.events.iter().any(|e| e.problem == Problem::OutOfMemory);
+    format!(
+        "<details{}><summary class=\"muted\">Memory limit: {} MB</summary>\
+         <form method=\"post\" action=\"/_system/app/memory\"><p>If the app uses more memory than this, \
+         the box stops it and starts it again, so the app can't freeze the whole box. A higher limit leaves \
+         less for Wi-Fi, Tailscale and these pages.</p>\
+         <p><select name=\"mb\">{options}</select> <button>Save</button></p></form></details>",
+        if open { " open" } else { "" },
+        m.limit_mb
+    )
 }
 
 /// "Update available" / "up to date" from the release manifest
@@ -608,6 +689,20 @@ fn name_section(s: &Status) -> String {
     )
 }
 
+/// Free memory, and what the big users take
+fn memory_line(m: &AppMemoryView) -> String {
+    let (Some(available), Some(total)) = (m.available_bytes, m.total_bytes) else {
+        return String::new();
+    };
+    let parts: Vec<String> =
+        [("the app", m.app_bytes), ("Tailscale", m.tailscale_bytes), ("these pages", m.agent_bytes)]
+            .iter()
+            .filter_map(|(name, bytes)| bytes.map(|b| format!("{name} {}", mb(b))))
+            .collect();
+    let users = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) };
+    format!("<p class=\"muted\">Memory: {} free of {}{users}</p>", mb(available), mb(total))
+}
+
 pub fn status(s: &Status, updates: &Updates) -> String {
     let mut b = String::from("<h1>Box</h1>");
     b.push_str(&wifi_section(updates.wifi));
@@ -623,10 +718,11 @@ pub fn status(s: &Status, updates: &Updates) -> String {
     };
     let _ = write!(
         b,
-        "<section><h2>System</h2><p class=\"ok\">Running version {}</p><p>{}</p>\
+        "<section><h2>System</h2><p class=\"ok\">Running version {}</p><p>{}</p>{}\
          <p class=\"muted\">Copy {} in use · up {}{}</p></section>",
         esc(&s.os.version),
         backup_line,
+        memory_line(updates.memory),
         esc(s.os.booted_slot.as_deref().unwrap_or("?")),
         duration(s.uptime_seconds),
         s.os.build.as_deref().map(|b| format!(" · build {}", esc(b))).unwrap_or_default(),
@@ -850,6 +946,7 @@ mod tests {
                 auto: &crate::autoupdate::Settings { enabled: true, timezone: None, testing: false },
                 last_night: None,
                 zones: &[],
+                memory: &Default::default(),
             },
         );
         assert!(!html.contains("version <script>") && html.contains("version &lt;script&gt;"));
@@ -876,6 +973,7 @@ mod tests {
             auto: &crate::autoupdate::Settings { enabled: true, timezone: None, testing: false },
             last_night: None,
             zones: &[],
+            memory: &Default::default(),
         };
         update_section(&u, "2026.10.19.2244-g77ccad4")
     }
@@ -967,6 +1065,7 @@ mod tests {
             auto: &crate::autoupdate::Settings { enabled: true, timezone: None, testing: false },
             last_night: None,
             zones: &[],
+            memory: Box::leak(Box::default()),
         };
         let html = app_section(&status(Some("box.tail1.ts.net")), &updates(Some("0.18.6"), Some("Ab<c")));
         assert!(html.contains("0.18.6 is running") && html.contains("An app update is available: 0.19.0"));
@@ -990,6 +1089,55 @@ mod tests {
         let plain = settings_address(&ts, &Serve::default());
         assert!(plain.contains("href=\"http://box/_system/\"") && !plain.contains("https://"));
         assert!(settings_address(&Tailscale::default(), &Serve::default()).is_empty());
+    }
+
+    #[test]
+    fn app_memory_problems_and_limit() {
+        let s = Status {
+            os: Default::default(),
+            tailscale: Default::default(),
+            data: None,
+            uptime_seconds: 0,
+            app_running: true,
+        };
+        let at = 1_000_000;
+        let m = AppMemoryView {
+            limit_mb: 192,
+            app_bytes: Some(40 << 20),
+            events: vec![
+                Event { at: at - 7200, problem: Problem::OutOfMemory, detail: String::new() },
+                Event { at: at - 3600, problem: Problem::OutOfMemory, detail: String::new() },
+                Event { at: at - 60, problem: Problem::Stopped, detail: "exit status <1>".into() },
+            ],
+            now: at,
+            ..Default::default()
+        };
+        let html = app_memory_lines(&s, &m);
+        assert!(html.contains("Using 40 MB of memory (its limit is 192 MB)"), "{html}");
+        assert!(
+            html.contains("ran out of memory twice in the last week (last time 1 h 0 min ago)"),
+            "{html}"
+        );
+        assert!(
+            html.contains("stopped unexpectedly once") && html.contains("exit status &lt;1&gt;"),
+            "{html}"
+        );
+        let form = app_memory_limit(&m);
+        assert!(form.starts_with("<details open>") && form.contains("value=\"192\" selected"), "{form}");
+        assert!(form.contains("256 MB (standard)"), "{form}");
+        // Nothing happened: just the usage, and the limit folded away
+        let quiet = AppMemoryView { limit_mb: 256, app_bytes: Some(1 << 20), now: at, ..Default::default() };
+        assert!(
+            !app_memory_lines(&s, &quiet).contains("warn")
+                && app_memory_limit(&quiet).starts_with("<details>")
+        );
+        let m = AppMemoryView {
+            available_bytes: Some(300 << 20),
+            total_bytes: Some(440 << 20),
+            tailscale_bytes: Some(45 << 20),
+            ..Default::default()
+        };
+        assert_eq!(memory_line(&m), "<p class=\"muted\">Memory: 300 MB free of 440 MB (Tailscale 45 MB)</p>");
     }
 
     #[test]

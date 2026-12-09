@@ -10,6 +10,7 @@
 //! It lives in the read-only OS image and only changes with OS updates, so a
 //! bad app update can never take away the page used to fix it.
 
+mod app_memory;
 mod app_source;
 mod app_update;
 mod auth;
@@ -62,6 +63,7 @@ struct AppState {
     app_source_file: Arc<PathBuf>,
     /// A release a preinstalled image carries, installed on first boot
     preload_dir: Arc<PathBuf>,
+    app_memory: app_memory::AppMemory,
 }
 
 impl AppState {
@@ -86,6 +88,7 @@ impl AppState {
             namer: hostname::Namer::new(&data_dir),
             app_source_file: Arc::new(app_source::SOURCE_FILE.into()),
             preload_dir: Arc::new(app_source::PRELOAD_DIR.into()),
+            app_memory: app_memory::AppMemory::new(&data_dir),
         }
     }
 }
@@ -160,6 +163,7 @@ fn router(state: AppState, front: Front) -> Router {
         .route("/_system/app/initial-password/forget", post(forget_initial_password))
         .route("/_system/app/source", post(app_source_preview))
         .route("/_system/app/source/pin", post(app_source_pin))
+        .route("/_system/app/memory", post(app_memory_form))
         .route("/_system/api/app/update", get(app_update_state).post(app_update_api))
         .route("/_system/api/tailscale/update", get(tailscale_update_state).post(tailscale_update_api))
         .route("/_system/tailscale/update", post(tailscale_update_form))
@@ -248,6 +252,7 @@ async fn status_page(State(state): State<AppState>) -> impl IntoResponse {
     let (login, wifi) = (state.tailscale_login.state(), state.wifi.view());
     let (auto, last_night) = (state.autoupdate.settings(), state.autoupdate.last_run());
     let zones = state.autoupdate.zones();
+    let memory = state.app_memory.view(app_memory::now());
     let updates = pages::Updates {
         install: &install,
         tailscale: &tailscale,
@@ -264,6 +269,7 @@ async fn status_page(State(state): State<AppState>) -> impl IntoResponse {
         auto: &auto,
         last_night: last_night.as_ref(),
         zones: &zones,
+        memory: &memory,
     };
     Html(pages::status(&status::gather().await, &updates))
 }
@@ -431,6 +437,18 @@ async fn rename(State(state): State<AppState>, Form(form): Form<RenameForm>) -> 
     match state.namer.rename(&form.name, signed_in).await {
         Ok(_) => Redirect::to("/_system/").into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Html(pages::message("Not renamed", &e))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AppMemoryForm {
+    mb: u32,
+}
+
+async fn app_memory_form(State(state): State<AppState>, Form(form): Form<AppMemoryForm>) -> Response {
+    match state.app_memory.set_limit(form.mb).await {
+        Ok(()) => Redirect::to("/_system/#app").into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Html(pages::message("Not saved", &e))).into_response(),
     }
 }
 
@@ -843,6 +861,13 @@ async fn main() {
     state.manifests.spawn_periodic();
     spawn_first_app_install(state.clone());
     spawn_night_updates(state.clone());
+    // The owner's memory limit for the app (the unit file only has the default)
+    let memory = state.app_memory.clone();
+    tokio::spawn(async move {
+        if let Err(e) = memory.apply().await {
+            eprintln!("{e}");
+        }
+    });
     state.wifi.spawn();
     captive_dns::spawn(wifi::HOTSPOT_ADDRESS);
     let listener = match tokio::net::TcpListener::bind(args.listen).await {
@@ -916,6 +941,7 @@ mod tests {
         state.namer = hostname::Namer::inert(dir);
         state.app_source_file = Arc::new(dir.join("box/app-source.json"));
         state.preload_dir = Arc::new(dir.join("app/preload"));
+        state.app_memory = app_memory::AppMemory::inert(dir);
         state
     }
 
@@ -1156,6 +1182,20 @@ mod tests {
         assert_eq!(r.location(), "/_system/");
         let r = fetch(&agent, "/_system/api/settings/updates", Some(&cookie)).await;
         assert!(r.body.contains("\"testing\":true"), "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn saves_the_app_memory_limit() {
+        let agent = start_agent(unused_port().await).await;
+        let r = submit(&agent, "/_system/app/memory", None, "mb=128").await;
+        assert!(r.location().contains("/_system/password"), "needs a login: {}", r.location());
+        let cookie = set_up(&agent).await;
+        let r = submit(&agent, "/_system/app/memory", Some(&cookie), "mb=4096").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        let r = submit(&agent, "/_system/app/memory", Some(&cookie), "mb=192").await;
+        assert_eq!(r.location(), "/_system/#app");
+        let saved = std::fs::read_to_string(agent._data.path().join("app-memory-limit")).unwrap();
+        assert_eq!(saved.trim(), "192");
     }
 
     #[tokio::test]

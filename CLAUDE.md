@@ -63,6 +63,12 @@ images) and `docs/box-api.md` (the optional box API).
   `tools/app-release.sh`) naming the tarball, SHA-256, command, env, secrets,
   first_login. The system manifest no longer carries the app. A preinstalled
   image's copy waits in `/data/app/preload/` and installs offline on first boot.
+  `box-app.service` caps the app at `MemoryMax=256M` (killed and restarted when
+  it goes over, so a runaway app can't freeze the box). The owner's choice
+  (`/data/agent/app-memory-limit`) is applied by the agent with `systemctl
+  set-property --runtime`; the unit's `ExecStopPost` (`app-stopped`) logs
+  unasked-for stops to `/data/agent/app-events` for the status page
+  (`app_memory.rs`).
 - Activation scripts in `/usr/libexec/box/` do the switch-and-health-check for
   things updated on `/data`; the agent downloads and verifies, then calls them.
   Exit status 0 activated, 1 failed and rolled back, 2 release unusable:
